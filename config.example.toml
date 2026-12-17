@@ -1,0 +1,31 @@
+listen_addr = "127.0.0.1:443"
+upstream_api = "https://discord.com"
+upstream_gateway = "wss://gateway.discord.gg"
+# Leave empty for direct connection (uses DoH to bypass hosts automatically), or set an optional HTTP proxy
+upstream_proxy = ""
+
+[plugins]
+no_track = true
+message_logger = true
+show_me_your_name = true
+show_hidden_channels = true
+fake_nitro = true
+silent_typing = true
+no_reply_mention = true
+fix_embeds = true
+clear_urls = true
+relationship_notifier = true
+anonymise_file_names = true
+white_nicknames = true
+
+[fake_nitro]
+emoji_size = 48
+sticker_size = 160
+spoof_premium_client = true
+enable_emoji_bypass = true
+enable_sticker_bypass = true
+
+[message_logger]
+log_file = "deleted_messages.jsonl"
+keep_deleted_in_chat = true
+show_edit_history = true
