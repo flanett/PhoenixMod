@@ -17,6 +17,122 @@ const SEND_MESSAGES_BIT: u64 = 1 << 11; // 0x800
 const READ_HISTORY_BIT: u64 = 1 << 16; // 0x10000
 const CONNECT_BIT: u64 = 1 << 20; // 0x100000
 const MAX_CACHED_MESSAGES: usize = 400;
+const MAX_CACHED_MEDIA_BYTES: u64 = 15 * 1024 * 1024;
+const MAX_CACHED_MEDIA_FILES: usize = 300;
+pub const MEDIA_CACHE_DIR: &str = "cached_media";
+
+static MEDIA_SAVES: AtomicU64 = AtomicU64::new(0);
+
+fn sanitize_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(32)
+        .collect()
+}
+
+pub fn media_cache_key(msg_id: &str, att_id: &str, filename: &str) -> String {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .filter(|e| e.len() <= 6 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_else(|| "bin".to_string());
+    format!("{}_{}.{}", sanitize_token(msg_id), sanitize_token(att_id), ext)
+}
+
+pub fn content_type_for_name(name: &str) -> &'static str {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn read_cached_media(name: &str) -> Option<(Vec<u8>, &'static str)> {
+    if name.is_empty()
+        || name.contains("..")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return None;
+    }
+    let path = std::path::Path::new(MEDIA_CACHE_DIR).join(name);
+    let bytes = std::fs::read(path).ok()?;
+    Some((bytes, content_type_for_name(name)))
+}
+
+fn is_image_attachment(att: &Value) -> bool {
+    if let Some(ct) = att.get("content_type").and_then(|v| v.as_str()) {
+        if ct.to_ascii_lowercase().starts_with("image/") {
+            return true;
+        }
+    }
+    if let Some(fname) = att.get("filename").and_then(|v| v.as_str()) {
+        let lower = fname.to_ascii_lowercase();
+        return lower.ends_with(".png")
+            || lower.ends_with(".jpg")
+            || lower.ends_with(".jpeg")
+            || lower.ends_with(".gif")
+            || lower.ends_with(".webp")
+            || lower.ends_with(".bmp")
+            || lower.ends_with(".avif");
+    }
+    false
+}
+
+fn is_cacheable_attachment(att: &Value) -> bool {
+    let size = att.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    if size > MAX_CACHED_MEDIA_BYTES {
+        return false;
+    }
+    if is_image_attachment(att) {
+        return true;
+    }
+    if let Some(ct) = att.get("content_type").and_then(|v| v.as_str()) {
+        if ct.to_ascii_lowercase().starts_with("video/") {
+            return true;
+        }
+    }
+    false
+}
+
+fn prune_media_cache_dir() {
+    let Ok(entries) = std::fs::read_dir(MEDIA_CACHE_DIR) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file() {
+                let mt = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mt, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if files.len() <= MAX_CACHED_MEDIA_FILES {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let remove_n = files.len() - MAX_CACHED_MEDIA_FILES;
+    for (_, p) in files.into_iter().take(remove_n) {
+        let _ = std::fs::remove_file(p);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedMessage {
@@ -423,10 +539,79 @@ impl PluginState {
         ))
     }
 
+    fn spawn_cache_attachments(&self, msg: &Value) {
+        let Some(msg_id) = msg.get("id").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let Some(atts) = msg.get("attachments").and_then(|v| v.as_array()) else {
+            return;
+        };
+        for (idx, att) in atts.iter().enumerate() {
+            if !is_cacheable_attachment(att) {
+                continue;
+            }
+            let att_id = att
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| idx.to_string());
+            let filename = att
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .unwrap_or("image.png");
+            let url = att
+                .get("url")
+                .and_then(|v| v.as_str())
+                .or_else(|| att.get("proxy_url").and_then(|v| v.as_str()))
+                .map(str::to_string);
+            let proxy_url = att
+                .get("proxy_url")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let Some(primary_url) = url else {
+                continue;
+            };
+
+            let key = media_cache_key(msg_id, &att_id, filename);
+            let dest = std::path::Path::new(MEDIA_CACHE_DIR).join(&key);
+            if dest.exists() {
+                continue;
+            }
+
+            let http = self.http.clone();
+            tokio::spawn(async move {
+                let _ = std::fs::create_dir_all(MEDIA_CACHE_DIR);
+                let mut bytes_opt = None;
+                for candidate in [Some(primary_url), proxy_url].into_iter().flatten() {
+                    if let Ok(resp) = http.get(&candidate).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(b) = resp.bytes().await {
+                                if !b.is_empty() && (b.len() as u64) <= MAX_CACHED_MEDIA_BYTES {
+                                    bytes_opt = Some(b);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(b) = bytes_opt {
+                    let tmp = dest.with_extension("tmp");
+                    if std::fs::write(&tmp, &b).is_ok() {
+                        let _ = std::fs::rename(&tmp, &dest);
+                        if MEDIA_SAVES.fetch_add(1, Ordering::Relaxed) % 25 == 0 {
+                            prune_media_cache_dir();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     async fn cache_message(&self, msg: &Value) {
         if !self.cfg().plugins.message_logger {
             return;
         }
+        self.spawn_cache_attachments(msg);
         if let Some((id, cached)) = Self::extract_cached_message(msg) {
             self.msg_cache.lock().await.insert(id, cached);
         }
@@ -435,6 +620,19 @@ impl PluginState {
     async fn cache_messages_batch(&self, msgs: &[Value]) {
         if !self.cfg().plugins.message_logger || msgs.is_empty() {
             return;
+        }
+        let mut cached_media_msgs = 0usize;
+        for msg in msgs {
+            if cached_media_msgs < 15
+                && msg
+                    .get("attachments")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+            {
+                self.spawn_cache_attachments(msg);
+                cached_media_msgs += 1;
+            }
         }
         let mut cache = self.msg_cache.lock().await;
         for msg in msgs {
@@ -1307,7 +1505,63 @@ impl PluginState {
                             } else {
                                 orig.content.clone()
                             };
-                            if !orig.attachments.is_empty() {
+
+                            // Rewrite cached attachments to local HTTPS (inline in Phoenix) + local HTTP (browser click)
+                            let mut rendered_links: Vec<String> = Vec::new();
+                            let mut embed_image_obj: Option<Value> = None;
+                            if let Some(atts) = full.get_mut("attachments").and_then(|v| v.as_array_mut()) {
+                                for (idx, att) in atts.iter_mut().enumerate() {
+                                    let att_id = att
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| idx.to_string());
+                                    let fname = att
+                                        .get("filename")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("file")
+                                        .to_string();
+                                    let key = media_cache_key(&id, &att_id, &fname);
+                                    let local_path = std::path::Path::new(MEDIA_CACHE_DIR).join(&key);
+                                    if !local_path.exists() && is_cacheable_attachment(att) {
+                                        for _ in 0..12 {
+                                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                            if local_path.exists() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if local_path.exists() {
+                                        let inline_url = format!("https://discord.com/__pm_media/{}", key);
+                                        let open_url = format!("http://127.0.0.1:{}/media/{}", crate::webui::UI_PORT, key);
+                                        att["url"] = Value::String(inline_url.clone());
+                                        att["proxy_url"] = Value::String(inline_url.clone());
+                                        if embed_image_obj.is_none() && is_image_attachment(att) {
+                                            let mut img = json!({
+                                                "url": inline_url,
+                                                "proxy_url": inline_url,
+                                            });
+                                            if let Some(w) = att.get("width").and_then(|v| v.as_u64()) {
+                                                img["width"] = Value::from(w);
+                                            }
+                                            if let Some(h) = att.get("height").and_then(|v| v.as_u64()) {
+                                                img["height"] = Value::from(h);
+                                            }
+                                            embed_image_obj = Some(img);
+                                        }
+                                        rendered_links.push(format!("[🖼 {}]({})", fname, open_url));
+                                    } else if let Some(u) = att.get("url").and_then(|v| v.as_str()) {
+                                        rendered_links.push(format!("[{}]({})", fname, u));
+                                    }
+                                }
+                            }
+                            if !rendered_links.is_empty() {
+                                if !desc.is_empty() {
+                                    desc.push_str("\n\n");
+                                }
+                                desc.push_str("Вложения: ");
+                                desc.push_str(&rendered_links.join(", "));
+                            } else if !orig.attachments.is_empty() {
                                 if !desc.is_empty() {
                                     desc.push_str("\n\n");
                                 }
@@ -1317,13 +1571,17 @@ impl PluginState {
                             if desc.is_empty() {
                                 desc = "*[пустое сообщение]*".to_string();
                             }
-                            embeds.push(json!({
+                            let mut del_embed = json!({
                                 "type": "rich",
                                 "color": 0xED4245u32,
                                 "author": { "name": format!("Удалено • автор: {}", orig.author) },
                                 "description": desc,
                                 "footer": { "text": format!("Удалено в {} • ID {}", now_time, id) }
-                            }));
+                            });
+                            if let Some(img) = embed_image_obj {
+                                del_embed["image"] = img;
+                            }
+                            embeds.push(del_embed);
                             embeds.extend(orig_embeds);
                             full["content"] = Value::String(String::new());
                             full["embeds"] = Value::Array(embeds);

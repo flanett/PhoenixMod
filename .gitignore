@@ -7,3 +7,5 @@ config.toml
 orig_proxy.txt
 hidden_diag.txt
 wtp_channels.txt
+
+cached_media/

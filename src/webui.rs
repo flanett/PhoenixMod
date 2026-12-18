@@ -228,9 +228,28 @@ async fn uninstall() -> impl IntoResponse {
     StatusCode::OK
 }
 
+async fn serve_media(
+    axum::extract::Path(file): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    if let Some((bytes, ct)) = crate::plugins::read_cached_media(&file) {
+        (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, ct),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=31536000"),
+            ],
+            bytes,
+        )
+            .into_response()
+    } else {
+        StatusCode::NOT_FOUND.into_response()
+    }
+}
+
 pub async fn serve_ui(state: UiState) {
     let app = Router::new()
         .route("/", get(index))
+        .route("/media/:file", get(serve_media))
         .route("/api/config", get(get_config).post(set_config))
         .route("/api/restart-discord", post(restart_discord))
         .route("/api/open-log", post(open_log))

@@ -29,6 +29,23 @@ pub async fn handle_rest(req: Request<Body>, state: Arc<PluginState>) -> Respons
     let raw_path = uri.path().to_string();
     let query = uri.query().map(|q| format!("?{}", q)).unwrap_or_default();
 
+    // MessageLogger local cached media (served over local HTTPS discord.com so deleted photos render inline!)
+    if method == Method::GET && raw_path.starts_with("/__pm_media/") {
+        let name = raw_path.trim_start_matches("/__pm_media/");
+        if let Some((bytes, ct)) = crate::plugins::read_cached_media(name) {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", ct)
+                .header("cache-control", "public, max-age=31536000")
+                .body(Body::from(bytes))
+                .unwrap();
+        }
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap();
+    }
+
     // NoTrack + SilentTyping check
     if state.is_tracking_path(&raw_path)
         || (method == Method::POST && state.is_typing_blocked(&raw_path))
