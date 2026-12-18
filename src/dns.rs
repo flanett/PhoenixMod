@@ -7,7 +7,7 @@ use std::time::Duration;
 pub async fn resolve_a_bypass_hosts(host: &str) -> IpAddr {
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_millis(1500))
         .build()
         .ok();
 

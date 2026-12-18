@@ -47,6 +47,29 @@ async fn proxy_entry(
     }
 }
 
+async fn probe_proxy_alive(proxy_url: &str) -> bool {
+    let trimmed = proxy_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let addr = if let Ok(u) = url::Url::parse(trimmed) {
+        match (u.host_str(), u.port_or_known_default()) {
+            (Some(h), Some(p)) => format!("{}:{}", h, p),
+            _ => return false,
+        }
+    } else {
+        trimmed.to_string()
+    };
+    matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 fn set_project_workdir() {
     if Path::new("config.toml").exists() {
         return;
@@ -127,32 +150,46 @@ fn main() {
     );
 
     let upstream_proxy = Arc::new(cfg.upstream_proxy.clone());
-    let mut http_builder = Client::builder()
+    let tmp_rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tmp rt");
+
+    // Always build a direct DoH-resolved client so turning VPN off seamlessly falls back to direct/zapret
+    let discord_ip = tmp_rt.block_on(dns::resolve_a_bypass_hosts("discord.com"));
+    info!("Direct fallback ready: discord.com -> {}", discord_ip);
+    let http_direct = Client::builder()
         .gzip(true)
         .brotli(true)
         .deflate(true)
         .tcp_nodelay(true)
-        .pool_max_idle_per_host(8);
-    if !cfg.upstream_proxy.trim().is_empty() {
-        info!("Chaining upstream traffic through {}", cfg.upstream_proxy);
-        http_builder = http_builder.proxy(
-            reqwest::Proxy::all(&cfg.upstream_proxy).expect("invalid upstream_proxy URL"),
-        );
-    } else {
-        // Direct mode: bypass Windows `hosts` via DoH so discord.com never loops to 127.0.0.1
-        let tmp_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("tmp rt");
-        let discord_ip = tmp_rt.block_on(dns::resolve_a_bypass_hosts("discord.com"));
-        info!("Direct mode: resolved discord.com -> {} via DoH", discord_ip);
-        http_builder = http_builder
-            .no_proxy()
-            .resolve("discord.com", std::net::SocketAddr::new(discord_ip, 443));
-    }
-    let http = http_builder.build().expect("failed to build reqwest client");
+        .pool_max_idle_per_host(8)
+        .no_proxy()
+        .resolve("discord.com", std::net::SocketAddr::new(discord_ip, 443))
+        .build()
+        .expect("failed to build direct reqwest client");
 
-    let state = PluginState::new(cfg, http);
+    let (http_proxy, proxy_alive) = if !cfg.upstream_proxy.trim().is_empty() {
+        let alive = tmp_rt.block_on(probe_proxy_alive(&cfg.upstream_proxy));
+        info!(
+            "Upstream proxy configured: {} (alive={})",
+            cfg.upstream_proxy, alive
+        );
+        let client = Client::builder()
+            .gzip(true)
+            .brotli(true)
+            .deflate(true)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(8)
+            .proxy(reqwest::Proxy::all(&cfg.upstream_proxy).expect("invalid upstream_proxy URL"))
+            .build()
+            .ok();
+        (client, alive)
+    } else {
+        (None, false)
+    };
+
+    let state = PluginState::new(cfg, http_direct, http_proxy, proxy_alive);
 
     // Run lightweight 2-worker Tokio proxy runtime so REST channel loads never block behind Gateway
     let state_bg = state.clone();
@@ -177,6 +214,21 @@ fn main() {
                     setup::ensure_proxy_override();
                 }
             });
+
+            // Auto-detect VPN/proxy up/down every 3s so toggling VPN seamlessly switches between proxy and direct
+            if state_bg.http_proxy.is_some() {
+                let state_probe = state_bg.clone();
+                let proxy_str = upstream_proxy.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        let alive = probe_proxy_alive(&proxy_str).await;
+                        state_probe
+                            .proxy_alive
+                            .store(alive, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
 
             let state_watch = state_bg.clone();
             tokio::spawn(async move {

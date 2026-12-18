@@ -115,38 +115,50 @@ pub async fn handle_gateway_ws(
     let host = parsed.host_str().unwrap_or("gateway.discord.gg");
     let port = parsed.port_or_known_default().unwrap_or(443);
 
-    let upstream_ws = if !cfg_snap.upstream_proxy.trim().is_empty() {
-        let tcp = match connect_via_http_proxy(&cfg_snap.upstream_proxy, host, port).await {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Upstream proxy CONNECT for gateway failed: {}", e);
-                return;
+    let mut proxy_conn = None;
+    if state.use_upstream_proxy() {
+        let connect_res = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            connect_via_http_proxy(&cfg_snap.upstream_proxy, host, port),
+        )
+        .await;
+        match connect_res {
+            Ok(Ok(tcp)) => {
+                let _ = tcp.set_nodelay(true);
+                match client_async_tls(&upstream_url, tcp).await {
+                    Ok((conn, _)) => proxy_conn = Some(conn),
+                    Err(e) => {
+                        warn!("Upstream gateway TLS via proxy failed ({}), falling back to direct", e);
+                        state.mark_proxy_down();
+                    }
+                }
             }
-        };
-        let _ = tcp.set_nodelay(true);
-        match client_async_tls(&upstream_url, tcp).await {
-            Ok((conn, _)) => conn,
-            Err(e) => {
-                error!("Upstream gateway TLS handshake via proxy failed: {}", e);
-                return;
+            _ => {
+                warn!("Upstream proxy CONNECT for gateway failed/timed out, falling back to direct");
+                state.mark_proxy_down();
             }
         }
-    } else {
-        // Direct mode: resolve gateway IP via DoH (bypassing Windows hosts -> 127.0.0.1 loop)
-        let ip = dns::resolve_a_bypass_hosts(host).await;
-        let tcp = match tokio::net::TcpStream::connect((ip, port)).await {
-            Ok(s) => s,
-            Err(e) => {
-                error!("Direct gateway TCP connect ({}:{}) failed: {}", ip, port, e);
-                return;
-            }
-        };
-        let _ = tcp.set_nodelay(true);
-        match client_async_tls(&upstream_url, tcp).await {
-            Ok((conn, _)) => conn,
-            Err(e) => {
-                error!("Direct gateway TLS handshake failed: {}", e);
-                return;
+    }
+
+    let upstream_ws = match proxy_conn {
+        Some(conn) => conn,
+        None => {
+            // Direct mode (zapret / native): resolve gateway IP via DoH bypassing hosts
+            let ip = dns::resolve_a_bypass_hosts(host).await;
+            let tcp = match tokio::net::TcpStream::connect((ip, port)).await {
+                Ok(s) => s,
+                Err(e) => {
+                    error!("Direct gateway TCP connect ({}:{}) failed: {}", ip, port, e);
+                    return;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            match client_async_tls(&upstream_url, tcp).await {
+                Ok((conn, _)) => conn,
+                Err(e) => {
+                    error!("Direct gateway TLS handshake failed: {}", e);
+                    return;
+                }
             }
         }
     };

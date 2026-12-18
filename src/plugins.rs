@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -154,7 +154,9 @@ pub struct RelationshipCache {
 
 pub struct PluginState {
     pub config: RwLock<Arc<Config>>,
-    pub http: Client,
+    pub http_direct: Client,
+    pub http_proxy: Option<Client>,
+    pub proxy_alive: AtomicBool,
     pub msg_cache: Mutex<MessageCache>,
     pub nitro_cache: Mutex<NitroCache>,
     pub my_user_id: Mutex<Option<String>>,
@@ -237,16 +239,42 @@ impl MessageCache {
 }
 
 impl PluginState {
-    pub fn new(config: Config, http: Client) -> Arc<Self> {
+    pub fn new(
+        config: Config,
+        http_direct: Client,
+        http_proxy: Option<Client>,
+        proxy_alive: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config: RwLock::new(Arc::new(config)),
-            http,
+            http_direct,
+            http_proxy,
+            proxy_alive: AtomicBool::new(proxy_alive),
             msg_cache: Mutex::new(MessageCache::new()),
             nitro_cache: Mutex::new(NitroCache::default()),
             my_user_id: Mutex::new(None),
             hidden_channels: Mutex::new(HashSet::new()),
             rel_cache: Mutex::new(RelationshipCache::default()),
         })
+    }
+
+    #[inline]
+    pub fn use_upstream_proxy(&self) -> bool {
+        self.http_proxy.is_some() && self.proxy_alive.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn http_client(&self) -> &Client {
+        if self.use_upstream_proxy() {
+            self.http_proxy.as_ref().unwrap()
+        } else {
+            &self.http_direct
+        }
+    }
+
+    #[inline]
+    pub fn mark_proxy_down(&self) {
+        self.proxy_alive.store(false, Ordering::Relaxed);
     }
 
     /// If user clicks a hidden channel, return a local "No Access" message array instead of hitting Discord (403)
@@ -578,12 +606,19 @@ impl PluginState {
                 continue;
             }
 
-            let http = self.http.clone();
+            let http = self.http_client().clone();
+            let http_fallback = self.http_direct.clone();
+            let used_proxy = self.use_upstream_proxy();
             tokio::spawn(async move {
                 let _ = std::fs::create_dir_all(MEDIA_CACHE_DIR);
                 let mut bytes_opt = None;
                 for candidate in [Some(primary_url), proxy_url].into_iter().flatten() {
-                    if let Ok(resp) = http.get(&candidate).send().await {
+                    let res = match http.get(&candidate).send().await {
+                        Ok(r) => Ok(r),
+                        Err(_) if used_proxy => http_fallback.get(&candidate).send().await,
+                        Err(e) => Err(e),
+                    };
+                    if let Ok(resp) = res {
                         if resp.status().is_success() {
                             if let Ok(b) = resp.bytes().await {
                                 if !b.is_empty() && (b.len() as u64) <= MAX_CACHED_MEDIA_BYTES {

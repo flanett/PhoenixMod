@@ -138,18 +138,31 @@ pub async fn handle_rest(req: Request<Body>, state: Arc<PluginState>) -> Respons
         body_bytes
     };
 
-    let mut out_req = state.http.request(method.clone(), &upstream_url);
-    for (k, v) in req_headers.iter() {
-        let name = k.as_str().to_ascii_lowercase();
-        if !is_hop_by_hop(&name) {
-            out_req = out_req.header(k.as_str(), v.as_bytes());
+    let build_req = |client: &reqwest::Client| {
+        let mut r = client.request(method.clone(), &upstream_url);
+        for (k, v) in req_headers.iter() {
+            let name = k.as_str().to_ascii_lowercase();
+            if !is_hop_by_hop(&name) {
+                r = r.header(k.as_str(), v.as_bytes());
+            }
         }
-    }
-    if !final_body.is_empty() {
-        out_req = out_req.body(final_body);
-    }
+        if !final_body.is_empty() {
+            r = r.body(final_body.clone());
+        }
+        r
+    };
 
-    let upstream_resp = match out_req.send().await {
+    let used_proxy = state.use_upstream_proxy();
+    let send_res = match build_req(state.http_client()).send().await {
+        Ok(r) => Ok(r),
+        Err(_) if used_proxy => {
+            state.mark_proxy_down();
+            build_req(&state.http_direct).send().await
+        }
+        Err(e) => Err(e),
+    };
+
+    let upstream_resp = match send_res {
         Ok(r) => r,
         Err(e) => {
             error!("Upstream REST error for {}: {}", upstream_url, e);
