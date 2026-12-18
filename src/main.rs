@@ -112,6 +112,8 @@ fn main() {
     // Standalone zero-script setup (cached after first run -> 0 subprocesses on normal starts)
     setup::ensure_root_ca(Path::new("certs/ca_cert.pem"));
     setup::ensure_windows_integration();
+    setup::ensure_proxy_override();
+    setup::ensure_phoenix_default_launcher();
     setup::ensure_hosts();
 
     info!("phoenix_mod starting on http://{}", listen_addr);
@@ -167,6 +169,14 @@ fn main() {
                 config_path: watch_path.clone(),
             };
             tokio::spawn(webui::serve_ui(ui_state));
+
+            // Keep WinINET ProxyOverride intact if a VPN client overwrites it after boot/reconnect
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    setup::ensure_proxy_override();
+                }
+            });
 
             let state_watch = state_bg.clone();
             tokio::spawn(async move {

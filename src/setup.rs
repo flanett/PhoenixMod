@@ -2,7 +2,162 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+type Hkey = isize;
+const HKEY_CURRENT_USER: Hkey = 0x8000_0001u32 as i32 as isize;
+const KEY_QUERY_VALUE: u32 = 0x0001;
+const KEY_SET_VALUE: u32 = 0x0002;
+const REG_SZ: u32 = 1;
+
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        hkey: Hkey,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut Hkey,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hkey: Hkey,
+        lp_value_name: *const u16,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hkey: Hkey,
+        lp_value_name: *const u16,
+        reserved: u32,
+        dw_type: u32,
+        lp_data: *const u8,
+        cb_data: u32,
+    ) -> i32;
+    fn RegCloseKey(hkey: Hkey) -> i32;
+}
+
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Pure-Rust Win32 registry check/repair for WinINET `ProxyOverride`.
+/// Zero subprocesses, <1ms. Safe to call on every startup and periodically (VPN apps often overwrite ProxyOverride).
+pub fn ensure_proxy_override() {
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let val_name = to_wide("ProxyOverride");
+    unsafe {
+        let mut hkey: Hkey = 0;
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hkey,
+        );
+        if rc != 0 {
+            return;
+        }
+
+        let mut reg_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let current = if RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut byte_len,
+        ) == 0
+            && byte_len >= 2
+        {
+            let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+            if RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut byte_len,
+            ) == 0
+            {
+                let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                String::from_utf16_lossy(&buf[..end])
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        let mut items: Vec<String> = if current.trim().is_empty() {
+            vec!["localhost".into(), "127.*".into(), "<local>".into()]
+        } else {
+            current
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+
+        let mut changed = false;
+        for dom in ["discord.com", "gateway.discord.gg"] {
+            if !items.iter().any(|x| x.eq_ignore_ascii_case(dom)) {
+                items.push(dom.to_string());
+                changed = true;
+            }
+        }
+
+        if changed {
+            let new_val = items.join(";");
+            let wide = to_wide(&new_val);
+            let _ = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                wide.as_ptr() as *const u8,
+                (wide.len() * 2) as u32,
+            );
+        }
+
+        RegCloseKey(hkey);
+    }
+}
+
+/// Ensure Discord's root launcher (`%LOCALAPPDATA%\Discord\Discord.exe`) selects Phoenix instead of Electron
+/// after a prior `boot_fallback` handoff.
+pub fn ensure_phoenix_default_launcher() {
+    if find_phoenix_exe().is_none() {
+        return;
+    }
+    let Some(local_app) = std::env::var_os("LOCALAPPDATA") else {
+        return;
+    };
+    let discord_dir = PathBuf::from(&local_app).join("Discord");
+    let launcher_cfg = discord_dir.join("launcher_settings.toml");
+    if let Ok(raw) = std::fs::read_to_string(&launcher_cfg) {
+        if !raw.contains(r#"distribution = "phoenix""#) {
+            let _ = std::fs::write(&launcher_cfg, "distribution = \"phoenix\"\n");
+        }
+    } else if discord_dir.exists() {
+        let _ = std::fs::write(&launcher_cfg, "distribution = \"phoenix\"\n");
+    }
+
+    let handoff = discord_dir.join("install-state").join("handoff.toml");
+    if handoff.exists() {
+        let _ = std::fs::remove_file(handoff);
+    }
+
+    let boot_state = PathBuf::from(&local_app)
+        .join("Discord-PhoenixData")
+        .join("boot-state");
+    if boot_state.exists() {
+        let _ = std::fs::remove_file(boot_state);
+    }
+}
 
 fn hidden_ps(script: &str) -> std::io::Result<std::process::ExitStatus> {
     Command::new("powershell")
