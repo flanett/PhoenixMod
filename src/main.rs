@@ -96,11 +96,17 @@ fn main() {
 
     let args: Vec<String> = std::env::args().collect();
     let is_uninstall = args.iter().any(|a| a == "--uninstall");
+    let is_cleanup_only = args.iter().any(|a| a == "--cleanup-only");
     let is_autostart = args.iter().any(|a| a == "--autostart");
     let no_launch = args.iter().any(|a| a == "--no-launch");
 
     if is_uninstall {
         setup::full_uninstall();
+        return;
+    }
+
+    if is_cleanup_only {
+        setup::deactivate_routing();
         return;
     }
 
@@ -287,11 +293,25 @@ fn main() {
         });
     });
 
-    // If launched manually (double-clicked), auto-launch Discord Phoenix (unless --no-launch)
+    // If launched manually (double-clicked), auto-launch Discord Phoenix and watch it:
+    // when Discord closes, cleanly restore hosts/ProxyOverride and exit so clicking the normal Discord icon launches vanilla Phoenix.
     if !is_autostart && !no_launch {
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(300));
             setup::launch_or_restart_discord(true);
+
+            // Give Discord Phoenix time to initialize before watching for exit
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if setup::is_restarting_discord() {
+                    continue;
+                }
+                if !setup::is_discord_running() {
+                    setup::deactivate_routing();
+                    std::process::exit(0);
+                }
+            }
         });
     }
 

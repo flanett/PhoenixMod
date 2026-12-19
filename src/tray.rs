@@ -142,6 +142,7 @@ pub fn run_tray(state: Arc<PluginState>, config_path: PathBuf) {
                     PostQuitMessage(0);
                     std::process::exit(0);
                 } else if id == &id_quit {
+                    setup::deactivate_routing();
                     PostQuitMessage(0);
                     std::process::exit(0);
                 }
